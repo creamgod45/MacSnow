@@ -2,6 +2,7 @@
 // --- Based on MacSnow 1.1 (Nov-2-2026) by rblackthorne ---
 // --- 1.0 was released on Oct 31, 1.1 includes a better GUI, MacOS 14+ support, snow refinements ---
 // --- Added: 讀取天氣資訊同步 (Open-Meteo weather drives speed / amount / drift) ---
+// --- Added: 桌面積雪 (snow piles up along the bottom of the screen, max 10 pt) ---
 
 import SwiftUI
 import AppKit
@@ -39,6 +40,14 @@ class SnowSettings: ObservableObject {
         UserDefaults.standard.string(forKey: "weatherCity") ?? "Taipei" {
         didSet { UserDefaults.standard.set(weatherCity, forKey: "weatherCity") }
     }
+
+    // Snow piling up along the bottom of the screen (persisted, on by default)
+    @Published var accumulate: Bool =
+        UserDefaults.standard.object(forKey: "accumulate") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(accumulate, forKey: "accumulate") }
+    }
+    // Bumped by the "清除" button; each snow window clears its pile when it changes
+    @Published var pileClearToken: Int = 0
 
     // Values computed from the latest weather report
     @Published var weatherSpeedFactor: Double = 1.0    // 1x ... 3x
@@ -380,7 +389,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: 150,
                 y: 150,
                 width: 320,
-                height: 470
+                height: 450
             ),
             styleMask: [
                 .titled,
@@ -589,6 +598,23 @@ struct ControlPanelView: View {
             )
             .toggleStyle(.switch)
 
+            // Snow accumulation
+
+            HStack {
+                Toggle(isOn: $settings.accumulate) {
+                    Label("桌面積雪", systemImage: "mountain.2")
+                }
+                .toggleStyle(.switch)
+
+                Spacer()
+
+                Button("清除") {
+                    settings.pileClearToken += 1
+                }
+                .disabled(!settings.accumulate)
+                .help("清除螢幕底部的積雪")
+            }
+
             // Weather sync
 
             VStack(alignment: .leading, spacing: 8) {
@@ -675,7 +701,7 @@ struct ControlPanelView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 320, height: 470)
+        .frame(width: 320, height: 450)
     }
 }
 
@@ -698,6 +724,152 @@ final class SnowClock {
     }
 }
 
+// --- 7a. SNOW ACCUMULATION ON THE BOTTOM OF THE SCREEN ---
+//
+// The ground is split into thin columns. Every flake that reaches the
+// surface adds a small bump where it lands (bigger flakes add more), and a
+// relaxation pass smooths steep steps so the pile looks like a soft drift.
+// The pile never grows taller than `maxHeight`, so it only covers a thin
+// strip along the bottom edge of the Dock.
+final class SnowPile {
+
+    static let maxHeight: CGFloat = 10          // points
+    static let depositFactor: CGFloat = 0.12    // pile area added per flake = factor × size²
+
+    let columnWidth: CGFloat = 2
+    private(set) var heights: [CGFloat]
+    private(set) var peak: CGFloat = 0
+
+    // Which fall cycle each flake last landed in (so it lands once per pass)
+    var landedCycle: [Int]
+    var clearToken = 0
+
+    // Fixed surface shape (0...1): a random mix of big mounds, medium lumps
+    // and small clumps, so the drift is uneven even when it is full
+    private let lumps: [CGFloat]
+
+    init(width: CGFloat, flakeCount: Int) {
+        let count = max(2, Int(ceil(width / 2)) + 1)
+        heights = Array(repeating: 0, count: count)
+        landedCycle = Array(repeating: Int.min, count: flakeCount)
+
+        var shape = [CGFloat](repeating: 0, count: count)
+        let span = CGFloat(count) * 2
+
+        // (number of bumps per 100 pt, width range in pt, strength range)
+        let layers: [(CGFloat, ClosedRange<CGFloat>, ClosedRange<CGFloat>)] = [
+            (1.5, 30...70, 0.6...1.0),   // big mounds
+            (6.0, 10...24, 0.4...0.8),   // lumps
+            (14.0, 3...8,  0.2...0.5)    // small clumps
+        ]
+        for (perHundred, widths, strengths) in layers {
+            for _ in 0..<Int(span / 100 * perHundred) {
+                let centre = CGFloat.random(in: 0...span)
+                let sigma = CGFloat.random(in: widths) / 2
+                let amp = CGFloat.random(in: strengths)
+                let lo = max(0, Int((centre - 3 * sigma) / 2))
+                let hi = min(count - 1, Int((centre + 3 * sigma) / 2))
+                guard lo <= hi else { continue }
+                for i in lo...hi {
+                    let d = CGFloat(i) * 2 - centre
+                    shape[i] += amp * exp(-(d * d) / (2 * sigma * sigma))
+                }
+            }
+        }
+        let top = shape.max() ?? 1
+        let bottom = shape.min() ?? 0
+        lumps = shape.map { top > bottom ? ($0 - bottom) / (top - bottom) : 1 }
+    }
+
+    // What is drawn: the real height shaped by the lumps (15%...100% of it)
+    private func shownHeight(_ i: Int) -> CGFloat {
+        heights[i] * (0.15 + 0.85 * lumps[i])
+    }
+
+    func height(atX x: CGFloat) -> CGFloat {
+        let i = Int(x / columnWidth)
+        guard i >= 0, i < heights.count else { return 0 }
+        return shownHeight(i)
+    }
+
+    func clear() {
+        for i in heights.indices { heights[i] = 0 }
+        peak = 0
+    }
+
+    // Spread `area` (pt²) over a triangular bump of the given radius
+    func deposit(atX x: CGFloat, area: CGFloat, radius: CGFloat) {
+        let c = x / columnWidth
+        let rc = max(radius / columnWidth, 1)
+        let lo = max(0, Int(floor(c - rc)))
+        let hi = min(heights.count - 1, Int(ceil(c + rc)))
+        guard lo <= hi else { return }
+
+        var total: CGFloat = 0
+        for i in lo...hi { total += max(0, 1 - abs(CGFloat(i) - c) / rc) }
+        guard total > 0 else { return }
+
+        for i in lo...hi {
+            let w = max(0, 1 - abs(CGFloat(i) - c) / rc) / total
+            heights[i] = min(SnowPile.maxHeight, heights[i] + area * w / columnWidth)
+            peak = max(peak, heights[i])
+        }
+    }
+
+    // Let steep steps slide down to neighbours (material is conserved)
+    func settle() {
+        guard peak > 0 else { return }
+        let maxStep: CGFloat = 0.8   // allow steeper steps -> rougher surface
+        for _ in 0..<1 {
+            for i in 0..<(heights.count - 1) {
+                let d = heights[i] - heights[i + 1]
+                if abs(d) > maxStep {
+                    let move = (abs(d) - maxStep) / 2 * (d > 0 ? 1 : -1)
+                    heights[i] -= move
+                    heights[i + 1] += move
+                }
+            }
+        }
+    }
+
+    func draw(in context: GraphicsContext, size: CGSize) {
+        guard peak > 0.05 else { return }
+
+        let H = size.height
+        var path = Path()
+        path.move(to: CGPoint(x: 0, y: H))
+        path.addLine(to: CGPoint(x: 0, y: H - shownHeight(0)))
+
+        for i in 1..<heights.count {
+            let prevX = CGFloat(i - 1) * columnWidth
+            let x = CGFloat(i) * columnWidth
+            path.addQuadCurve(
+                to: CGPoint(x: (prevX + x) / 2, y: H - (shownHeight(i - 1) + shownHeight(i)) / 2),
+                control: CGPoint(x: prevX, y: H - shownHeight(i - 1))
+            )
+        }
+
+        path.addLine(to: CGPoint(x: size.width, y: H - shownHeight(heights.count - 1)))
+        path.addLine(to: CGPoint(x: size.width, y: H))
+        path.closeSubpath()
+
+        context.fill(
+            path,
+            with: .linearGradient(
+                Gradient(colors: [
+                    Color.white,
+                    Color(red: 0.86, green: 0.91, blue: 0.97)
+                ]),
+                startPoint: CGPoint(x: 0, y: H - SnowPile.maxHeight),
+                endPoint: CGPoint(x: 0, y: H)
+            )
+        )
+
+        // Faint outline so the drift is visible on white windows too
+        context.stroke(path, with: .color(Color(white: 0.7).opacity(0.6)), lineWidth: 0.7)
+    }
+}
+
 struct SnowCanvasView: View {
 
     let screenSize: CGSize
@@ -706,6 +878,7 @@ struct SnowCanvasView: View {
 
     @State private var flakes: [Snowflake] = []
     @State private var clock = SnowClock()
+    @State private var pile: SnowPile
 
     private let baseFlakeCount: Int
 
@@ -744,6 +917,15 @@ struct SnowCanvasView: View {
         }
 
         _flakes = State(initialValue: temporaryFlakes)
+        _pile = State(initialValue: SnowPile(width: screenSize.width, flakeCount: total))
+    }
+
+    // Apply "clear" requests and the on/off switch from the control panel
+    private func syncPile() {
+        if pile.clearToken != settings.pileClearToken || !settings.accumulate {
+            pile.clear()
+            pile.clearToken = settings.pileClearToken
+        }
     }
 
     var body: some View {
@@ -756,6 +938,8 @@ struct SnowCanvasView: View {
 
                     Canvas { context, size in
 
+                        syncPile()
+
                         let timeSeconds = timeline.date.timeIntervalSince1970
 
                         clock.advance(
@@ -767,6 +951,7 @@ struct SnowCanvasView: View {
                         let fallPhase = CGFloat(clock.fallPhase)
                         let driftPhase = CGFloat(clock.driftPhase)
                         let currentGlobalSize = CGFloat(settings.sizeMultiplier)
+                        let accumulate = settings.accumulate
 
                         let visibleCount = min(
                             flakes.count,
@@ -776,7 +961,9 @@ struct SnowCanvasView: View {
                         let wrapHeight = screenSize.height + 60
                         let wrapWidth = screenSize.width + 100
 
-                        for flake in flakes.prefix(visibleCount) {
+                        for index in 0..<visibleCount {
+
+                            let flake = flakes[index]
 
                             guard let resolvedFlake = context.resolveSymbol(
                                 id: flake.type
@@ -787,6 +974,7 @@ struct SnowCanvasView: View {
                             // Falling position
 
                             let fall = flake.initialY + flake.speedMultiplier * fallPhase
+                            let cycle = Int(fall / wrapHeight)
                             let currentY = fall.truncatingRemainder(dividingBy: wrapHeight) - 30
 
                             // Horizontal: gentle sway + wind drift (faster flakes
@@ -801,6 +989,34 @@ struct SnowCanvasView: View {
                                 .truncatingRemainder(dividingBy: wrapWidth)
                             if x < 0 { x += wrapWidth }
                             let currentX = x - 50 + CGFloat(currentSway)
+
+                            let dynamicSize =
+                                flake.size * currentGlobalSize
+
+                            // Landing: once a flake touches the snow surface it
+                            // joins the pile and stays hidden until it wraps
+                            // back to the top.
+
+                            if accumulate {
+
+                                if pile.landedCycle[index] == cycle {
+                                    continue
+                                }
+
+                                let surface = screenSize.height - pile.height(atX: currentX)
+
+                                if currentY >= surface - dynamicSize * 0.3 {
+                                    pile.landedCycle[index] = cycle
+                                    if currentX >= 0 && currentX <= screenSize.width {
+                                        pile.deposit(
+                                            atX: currentX,
+                                            area: SnowPile.depositFactor * dynamicSize * dynamicSize,
+                                            radius: max(dynamicSize * 0.8, 3)
+                                        )
+                                    }
+                                    continue
+                                }
+                            }
 
                             var innerContext = context
 
@@ -823,9 +1039,6 @@ struct SnowCanvasView: View {
 
                             // Size
 
-                            let dynamicSize =
-                                flake.size * currentGlobalSize
-
                             let scale = dynamicSize / 30.0
 
                             innerContext.scaleBy(
@@ -839,6 +1052,11 @@ struct SnowCanvasView: View {
                             )
                         }
 
+                        if accumulate {
+                            pile.settle()
+                            pile.draw(in: context, size: size)
+                        }
+
                     } symbols: {
 
                         CrystalTemplateView(type: 0).tag(0)
@@ -846,6 +1064,14 @@ struct SnowCanvasView: View {
                         CrystalTemplateView(type: 2).tag(2)
 
                     }
+                }
+
+            } else if settings.accumulate {
+
+                // Paused: snow stops falling, but what has piled up stays
+                Canvas { context, size in
+                    syncPile()
+                    pile.draw(in: context, size: size)
                 }
 
             } else {

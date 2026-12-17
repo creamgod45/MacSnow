@@ -47,6 +47,10 @@ Privacy: only the city name you type and its coordinates are sent to Open-Meteo.
 
 Other changes: changing speed (slider or weather) no longer makes flakes jump; the switch and city are remembered between launches.
 
+## 桌面積雪 (Snow accumulation)
+
+With the **桌面積雪** switch on (default), flakes that reach the bottom of the screen settle into a soft, lumpy snow drift that slowly gets thicker. Each landing flake adds snow where it lands, so heavier snowfall (more flakes, bigger flakes, faster fall, or stormy weather with 讀取天氣資訊同步) builds the drift faster. The drift tops out at **10 pt**, so it only covers a thin strip along the bottom edge of the Dock. Clicks pass straight through it. **清除** clears the drift; pausing keeps the snow on the ground.
+
 ### Build from source
 
 Requires the Xcode command line tools, Apple Silicon:

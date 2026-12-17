@@ -34,6 +34,9 @@ cat > build/MacSnow.app/Contents/Info.plist <<'PLIST'
 </dict></plist>
 PLIST
 printf 'APPL????' > build/MacSnow.app/Contents/PkgInfo
+# Folders synced by iCloud (e.g. ~/Documents) add Finder/File Provider
+# metadata that codesign rejects, so strip it first
+xattr -cr build/MacSnow.app
 codesign --force --sign - --timestamp=none build/MacSnow.app
 if [[ "$1" == "--install" ]]; then
   pkill -x MacSnow || true
