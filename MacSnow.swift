@@ -1,4 +1,4 @@
-// --- MacSnow 1.2: 1.1 + Weather Sync + App Icon ---
+// --- MacSnow 1.3: 1.1 + Weather Sync + App Icon + Snow Accumulation ---
 // --- Based on MacSnow 1.1 (Nov-2-2026) by rblackthorne ---
 // --- 1.0 was released on Oct 31, 1.1 includes a better GUI, MacOS 14+ support, snow refinements ---
 // --- Added: 讀取天氣資訊同步 (Open-Meteo weather drives speed / amount / drift) ---
