@@ -55,3 +55,5 @@ Requires the Xcode command line tools, Apple Silicon:
 ./build.sh            # builds build/MacSnow.app
 ./build.sh --install  # builds and installs to /Applications
 ```
+
+The app icon is drawn in code by `Icon/make_icon.swift`; `build.sh` turns `Icon/AppIcon-1024.png` into `AppIcon.icns`. To change it, edit the script and run `xcrun swift Icon/make_icon.swift Icon/AppIcon-1024.png`.
