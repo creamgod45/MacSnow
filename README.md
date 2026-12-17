@@ -30,3 +30,28 @@ Because this application is built independently without an official Apple Develo
 2. Drag MacSnow.app into your local Applications folder.
 3. Do not double-click the app to open it first. Instead, Right-click (or Control-click) the app icon and select Open.
 4. When the security prompt pops up asking to confirm the unverified developer, click Open to grant a permanent, local system exception.
+
+---
+
+## 讀取天氣資訊同步 (Weather Sync) — added in this fork
+
+A new **讀取天氣資訊同步** switch in the control panel makes the snowfall follow the real weather of a city you choose (Chinese or English names, e.g. `Taipei`, `台北`, `東京`, `London`). Weather comes from [Open-Meteo](https://open-meteo.com) (free, no API key) and refreshes every 10 minutes.
+
+| Weather | Effect |
+| --- | --- |
+| Wind speed | Faster fall: 0 km/h = 1×, 30 km/h = 2×, 60+ km/h = 3× |
+| Wind direction | Flakes drift sideways the way the wind blows |
+| Rain / snow amount | More flakes: 0 mm = 1×, 5 mm = 2×, 10+ mm = 3× (any precipitation ≥ 1.5×, thunderstorm ≥ 2.5×) |
+
+Privacy: only the city name you type and its coordinates are sent to Open-Meteo. No location permission is requested.
+
+Other changes: changing speed (slider or weather) no longer makes flakes jump; the switch and city are remembered between launches.
+
+### Build from source
+
+Requires the Xcode command line tools, Apple Silicon:
+
+```bash
+./build.sh            # builds build/MacSnow.app
+./build.sh --install  # builds and installs to /Applications
+```

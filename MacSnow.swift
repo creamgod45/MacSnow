@@ -1,6 +1,7 @@
-// --- MacSnow 1.1, Nov-2-2026 ---
-// --- Began as functional Gemini slop (in the Brave browser lol) ---
+// --- MacSnow 1.1 + Weather Sync ---
+// --- Based on MacSnow 1.1 (Nov-2-2026) by rblackthorne ---
 // --- 1.0 was released on Oct 31, 1.1 includes a better GUI, MacOS 14+ support, snow refinements ---
+// --- Added: 讀取天氣資訊同步 (Open-Meteo weather drives speed / amount / drift) ---
 
 import SwiftUI
 import AppKit
@@ -12,6 +13,7 @@ import CoreGraphics
 struct Snowflake: Identifiable {
     let id = UUID()
     var initialX: CGFloat
+    var initialY: CGFloat
     var speedMultiplier: CGFloat
     var size: CGFloat
     var opacity: Double
@@ -27,9 +29,284 @@ class SnowSettings: ObservableObject {
     @Published var sizeMultiplier: Double = 1.0
     @Published var isSnowing: Bool = true
     @Published var behindWindows: Bool = false
+
+    // Weather sync (persisted between launches)
+    @Published var weatherSync: Bool =
+        UserDefaults.standard.bool(forKey: "weatherSync") {
+        didSet { UserDefaults.standard.set(weatherSync, forKey: "weatherSync") }
+    }
+    @Published var weatherCity: String =
+        UserDefaults.standard.string(forKey: "weatherCity") ?? "Taipei" {
+        didSet { UserDefaults.standard.set(weatherCity, forKey: "weatherCity") }
+    }
+
+    // Values computed from the latest weather report
+    @Published var weatherSpeedFactor: Double = 1.0    // 1x ... 3x
+    @Published var weatherDensityFactor: Double = 1.0  // 1x ... 3x
+    @Published var weatherDriftX: Double = 0           // points per second, + = right
+    @Published var weatherStatus: String = ""
+
+    static let maxDensity: Double = 3.0
+
+    var effectiveSpeed: Double {
+        speedMultiplier * (weatherSync ? weatherSpeedFactor : 1.0)
+    }
+    var effectiveDensity: Double {
+        weatherSync ? min(weatherDensityFactor, SnowSettings.maxDensity) : 1.0
+    }
+    var effectiveDrift: Double {
+        weatherSync ? weatherDriftX : 0
+    }
 }
 
-// --- 3. MAIN APPLICATION LIFECYCLE ---
+// --- 3. WEATHER SERVICE (Open-Meteo, no API key) ---
+
+struct WeatherReport {
+    var placeName: String
+    var windSpeedKmh: Double
+    var windDirectionDeg: Double
+    var precipitationMm: Double
+    var weatherCode: Int
+}
+
+enum WeatherError: LocalizedError {
+    case cityNotFound(String)
+    case badResponse(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .cityNotFound(let c): return "找不到城市「\(c)」，可改用英文名稱試試"
+        case .badResponse(let s): return "伺服器回應 \(s)"
+        }
+    }
+}
+
+private struct GeoResponse: Decodable {
+    struct Place: Decodable {
+        let name: String
+        let latitude: Double
+        let longitude: Double
+        let country: String?
+        let population: Int?
+    }
+    let results: [Place]?
+}
+
+private struct ForecastResponse: Decodable {
+    struct Current: Decodable {
+        let windSpeed: Double
+        let windDirection: Double
+        let precipitation: Double
+        let weatherCode: Int
+
+        enum CodingKeys: String, CodingKey {
+            case windSpeed = "wind_speed_10m"
+            case windDirection = "wind_direction_10m"
+            case precipitation
+            case weatherCode = "weather_code"
+        }
+    }
+    let current: Current
+}
+
+final class WeatherService {
+
+    private let settings: SnowSettings
+    private var cancellables = Set<AnyCancellable>()
+    private var timer: Timer?
+    private var task: Task<Void, Never>?
+    private let refreshInterval: TimeInterval = 600 // 10 minutes
+
+    init(settings: SnowSettings) {
+        self.settings = settings
+
+        settings.$weatherSync
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] on in self?.setEnabled(on) }
+            .store(in: &cancellables)
+
+        // Re-fetch shortly after the user stops typing a new city
+        settings.$weatherCity
+            .removeDuplicates()
+            .dropFirst()
+            .debounce(for: .seconds(1.2), scheduler: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self = self, self.settings.weatherSync else { return }
+                self.refresh()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func setEnabled(_ on: Bool) {
+        timer?.invalidate()
+        timer = nil
+        task?.cancel()
+
+        guard on else {
+            settings.weatherSpeedFactor = 1.0
+            settings.weatherDensityFactor = 1.0
+            settings.weatherDriftX = 0
+            settings.weatherStatus = ""
+            return
+        }
+
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    func refresh() {
+        task?.cancel()
+
+        let city = settings.weatherCity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !city.isEmpty else {
+            settings.weatherStatus = "請輸入城市名稱"
+            return
+        }
+
+        settings.weatherStatus = "讀取天氣中…"
+
+        task = Task { @MainActor [weak self] in
+            do {
+                let report = try await WeatherService.fetch(city: city)
+                guard !Task.isCancelled else { return }
+                self?.apply(report)
+            } catch is CancellationError {
+                // superseded by a newer request
+            } catch let error as URLError where error.code == .cancelled {
+                // superseded by a newer request
+            } catch {
+                self?.settings.weatherStatus =
+                    "天氣讀取失敗：\(error.localizedDescription)（維持上次效果）"
+            }
+        }
+    }
+
+    private static func getJSON<T: Decodable>(_ type: T.Type, _ url: URL) async throws -> T {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw WeatherError.badResponse(http.statusCode)
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    // Chinese names are matched loosely by the geocoder ("台北" finds nothing,
+    // "台北市" does; "上海市" finds a town in the US). Try a few spellings and
+    // keep the most populous match.
+    private static func nameCandidates(_ city: String) -> [String] {
+        let base = city.replacingOccurrences(of: "臺", with: "台")
+        var names = [base]
+        let hasCJK = base.unicodeScalars.contains { $0.value >= 0x2E80 }
+        if hasCJK, let last = base.last {
+            if "市縣县都".contains(last) {
+                if base.count > 1 { names.append(String(base.dropLast())) }
+            } else {
+                names.append(base + "市")
+            }
+        }
+        var seen = Set<String>()
+        return names.filter { seen.insert($0).inserted }
+    }
+
+    static func fetch(city: String) async throws -> WeatherReport {
+        // 1) City name -> coordinates
+        var places: [GeoResponse.Place] = []
+        for name in nameCandidates(city) {
+            var geo = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
+            geo.queryItems = [
+                URLQueryItem(name: "name", value: name),
+                URLQueryItem(name: "count", value: "10"),
+                URLQueryItem(name: "language", value: "zh"),
+                URLQueryItem(name: "format", value: "json")
+            ]
+            places += try await getJSON(GeoResponse.self, geo.url!).results ?? []
+        }
+        guard let place = places.max(by: { ($0.population ?? 0) < ($1.population ?? 0) }) else {
+            throw WeatherError.cityNotFound(city)
+        }
+
+        // 2) Current conditions
+        var fc = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
+        fc.queryItems = [
+            URLQueryItem(name: "latitude", value: String(place.latitude)),
+            URLQueryItem(name: "longitude", value: String(place.longitude)),
+            URLQueryItem(name: "current",
+                         value: "wind_speed_10m,wind_direction_10m,precipitation,weather_code"),
+            URLQueryItem(name: "wind_speed_unit", value: "kmh")
+        ]
+        let forecast = try await getJSON(ForecastResponse.self, fc.url!)
+        let c = forecast.current
+
+        return WeatherReport(
+            placeName: [place.name, place.country].compactMap { $0 }.joined(separator: ", "),
+            windSpeedKmh: max(0, c.windSpeed),
+            windDirectionDeg: c.windDirection,
+            precipitationMm: max(0, c.precipitation),
+            weatherCode: c.weatherCode
+        )
+    }
+
+    private func apply(_ r: WeatherReport) {
+        // Wind -> faster fall: 0 km/h = 1x, 30 km/h = 2x, 60+ km/h = 3x
+        let wind = min(r.windSpeedKmh, 60)
+        let speed = 1.0 + wind / 30.0
+
+        // Rain / snow -> more flakes: 0 mm = 1x, 5 mm = 2x, 10+ mm = 3x
+        var density = 1.0 + min(r.precipitationMm, 10) / 5.0
+        if WeatherService.isWet(r.weatherCode) { density = max(density, 1.5) }
+        if r.weatherCode >= 95 { density = max(density, 2.5) }   // thunderstorm
+        density = min(density, SnowSettings.maxDensity)
+
+        // Wind direction is where the wind comes FROM (meteorological).
+        // A westerly (270°) blows toward the east -> flakes drift right.
+        let radians = r.windDirectionDeg * .pi / 180
+        let drift = -sin(radians) * wind * 3.0  // 30 km/h ≈ 90 pt/s sideways
+
+        settings.weatherSpeedFactor = speed
+        settings.weatherDensityFactor = density
+        settings.weatherDriftX = drift
+
+        let time = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .short)
+        settings.weatherStatus = String(
+            format: "%@：%@，風速 %.0f km/h，降水 %.1f mm\n→ 速度 ×%.1f、雪量 ×%.1f（%@ 更新）",
+            r.placeName, WeatherService.describe(r.weatherCode),
+            r.windSpeedKmh, r.precipitationMm, speed, density, time
+        )
+    }
+
+    static func isWet(_ code: Int) -> Bool {
+        switch code {
+        case 51...67, 71...77, 80...86, 95...99: return true
+        default: return false
+        }
+    }
+
+    static func describe(_ code: Int) -> String {
+        switch code {
+        case 0: return "晴"
+        case 1...3: return "多雲"
+        case 45, 48: return "霧"
+        case 51...57: return "毛毛雨"
+        case 61...67: return "下雨"
+        case 71...77: return "下雪"
+        case 80...82: return "陣雨"
+        case 85, 86: return "陣雪"
+        case 95...99: return "雷雨"
+        default: return "天氣代碼 \(code)"
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        task?.cancel()
+    }
+}
+
+// --- 4. MAIN APPLICATION LIFECYCLE ---
 
 @main
 struct MacSnowApp: App {
@@ -42,7 +319,7 @@ struct MacSnowApp: App {
     }
 }
 
-// --- 4. APP DELEGATE AND WINDOW MANAGEMENT ---
+// --- 5. APP DELEGATE AND WINDOW MANAGEMENT ---
 
 class AppDelegate: NSObject, NSApplicationDelegate {
 
@@ -53,6 +330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     var workspaceObserver: NSObjectProtocol?
 
     let settings = SnowSettings()
+    var weatherService: WeatherService?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
 
@@ -102,7 +380,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 x: 150,
                 y: 150,
                 width: 320,
-                height: 310
+                height: 470
             ),
             styleMask: [
                 .titled,
@@ -118,7 +396,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         controlBox.isReleasedWhenClosed = false
 
         let controlView = NSHostingView(
-            rootView: ControlPanelView(settings: settings)
+            rootView: ControlPanelView(settings: settings, onRefreshWeather: { [weak self] in
+                self?.weatherService?.refresh()
+            })
         )
 
         controlBox.contentView = controlView
@@ -126,6 +406,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         controlBox.makeKeyAndOrderFront(nil)
 
         controlWindow = controlBox
+
+        weatherService = WeatherService(settings: settings)
 
         // Observe Behind App Windows setting
 
@@ -178,9 +460,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             kCGNullWindowID
         ) as? [[String: Any]] ?? []
 
-        // Find the frontmost ordinary application window.
-        // Exclude MacSnow's own windows.
-
         let foregroundWindow = windowList.first { info in
 
             guard
@@ -192,14 +471,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 return false
             }
 
-            // Prefer the active application when it is not MacSnow.
             if let frontmostPID = frontmostPID,
                Int(frontmostPID) != ownPID {
                 return ownerPID == Int(frontmostPID)
             }
-
-            // When MacSnow is active, use the previous
-            // frontmost external application window.
 
             return true
         }
@@ -209,8 +484,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ] as? Int else {
             return
         }
-
-        // Place snow immediately below the foreground window
 
         for window in snowWindows {
 
@@ -222,8 +495,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             )
         }
     }
-
-    // Reopen control panel when Dock icon is clicked
 
     func applicationShouldHandleReopen(
         _ sender: NSApplication,
@@ -250,11 +521,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// --- 5. NATIVE MACOS CONTROL PANEL ---
+// --- 6. NATIVE MACOS CONTROL PANEL ---
 
 struct ControlPanelView: View {
 
     @ObservedObject var settings: SnowSettings
+    var onRefreshWeather: () -> Void
 
     var body: some View {
 
@@ -317,6 +589,38 @@ struct ControlPanelView: View {
             )
             .toggleStyle(.switch)
 
+            // Weather sync
+
+            VStack(alignment: .leading, spacing: 8) {
+
+                Toggle(isOn: $settings.weatherSync) {
+                    Label("讀取天氣資訊同步", systemImage: "cloud.sun.rain")
+                }
+                .toggleStyle(.switch)
+
+                if settings.weatherSync {
+
+                    HStack {
+                        TextField("城市（例如 Taipei、台北）", text: $settings.weatherCity)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit { onRefreshWeather() }
+
+                        Button {
+                            onRefreshWeather()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .help("立即更新天氣")
+                    }
+
+                    Text(settings.weatherStatus.isEmpty ? " " : settings.weatherStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
             // Snow Velocity
 
             VStack(alignment: .leading, spacing: 8) {
@@ -371,11 +675,28 @@ struct ControlPanelView: View {
             Spacer(minLength: 0)
         }
         .padding(20)
-        .frame(width: 320, height: 310)
+        .frame(width: 320, height: 470)
     }
 }
 
-// --- 6. SNOWFALL ANIMATION AND RENDERING ---
+// --- 7. SNOWFALL ANIMATION AND RENDERING ---
+
+// Integrates fall / drift over time so that changing the speed (by slider or
+// weather) changes how fast flakes move, instead of making them jump.
+final class SnowClock {
+    private var lastTime: TimeInterval?
+    private(set) var fallPhase: Double = 0
+    private(set) var driftPhase: Double = 0
+
+    func advance(to time: TimeInterval, speed: Double, drift: Double) {
+        if let last = lastTime {
+            let dt = min(max(time - last, 0), 0.1)
+            fallPhase += dt * speed * 0.5
+            driftPhase += dt * drift
+        }
+        lastTime = time
+    }
+}
 
 struct SnowCanvasView: View {
 
@@ -384,22 +705,33 @@ struct SnowCanvasView: View {
     @ObservedObject var settings: SnowSettings
 
     @State private var flakes: [Snowflake] = []
+    @State private var clock = SnowClock()
+
+    private let baseFlakeCount: Int
 
     init(screenSize: CGSize, settings: SnowSettings) {
 
         self.screenSize = screenSize
         self.settings = settings
 
-        let flakeCount = Int(screenSize.width / 18)
+        let base = Int(screenSize.width / 18)
+        self.baseFlakeCount = base
+
+        // Pre-generate enough flakes for the heaviest weather; only
+        // `base * effectiveDensity` of them are drawn at any time.
+        let total = Int(Double(base) * SnowSettings.maxDensity)
 
         var temporaryFlakes: [Snowflake] = []
 
-        for _ in 0..<flakeCount {
+        for _ in 0..<total {
 
             temporaryFlakes.append(
                 Snowflake(
                     initialX: CGFloat.random(
                         in: -50...screenSize.width + 50
+                    ),
+                    initialY: CGFloat.random(
+                        in: 0...screenSize.height + 60
                     ),
                     speedMultiplier: CGFloat.random(in: 30...90),
                     size: CGFloat.random(in: 5...10),
@@ -426,7 +758,25 @@ struct SnowCanvasView: View {
 
                         let timeSeconds = timeline.date.timeIntervalSince1970
 
-                        for flake in flakes {
+                        clock.advance(
+                            to: timeSeconds,
+                            speed: settings.effectiveSpeed,
+                            drift: settings.effectiveDrift
+                        )
+
+                        let fallPhase = CGFloat(clock.fallPhase)
+                        let driftPhase = CGFloat(clock.driftPhase)
+                        let currentGlobalSize = CGFloat(settings.sizeMultiplier)
+
+                        let visibleCount = min(
+                            flakes.count,
+                            Int(Double(baseFlakeCount) * settings.effectiveDensity)
+                        )
+
+                        let wrapHeight = screenSize.height + 60
+                        let wrapWidth = screenSize.width + 100
+
+                        for flake in flakes.prefix(visibleCount) {
 
                             guard let resolvedFlake = context.resolveSymbol(
                                 id: flake.type
@@ -434,32 +784,23 @@ struct SnowCanvasView: View {
                                 continue
                             }
 
-                            let currentGlobalSpeed =
-                                CGFloat(settings.speedMultiplier)
+                            // Falling position
 
-                            let currentGlobalSize =
-                                CGFloat(settings.sizeMultiplier)
+                            let fall = flake.initialY + flake.speedMultiplier * fallPhase
+                            let currentY = fall.truncatingRemainder(dividingBy: wrapHeight) - 30
 
-                            // Calculate falling position
-
-                            let calculatedFall =
-                                flake.speedMultiplier *
-                                currentGlobalSpeed *
-                                CGFloat(timeSeconds * 0.5)
-
-                            let currentY =
-                                calculatedFall.truncatingRemainder(
-                                    dividingBy: screenSize.height + 60
-                                ) - 30
-
-                            // Calculate horizontal movement
+                            // Horizontal: gentle sway + wind drift (faster flakes
+                            // are "closer" and drift a bit more), wrapped around
 
                             let currentSway =
                                 sin(timeSeconds * flake.swingSpeed) *
                                 Double(flake.swingWidth)
 
-                            let currentX =
-                                flake.initialX + CGFloat(currentSway)
+                            let windOffset = driftPhase * (flake.speedMultiplier / 60)
+                            var x = (flake.initialX + 50 + windOffset)
+                                .truncatingRemainder(dividingBy: wrapWidth)
+                            if x < 0 { x += wrapWidth }
+                            let currentX = x - 50 + CGFloat(currentSway)
 
                             var innerContext = context
 
@@ -470,7 +811,7 @@ struct SnowCanvasView: View {
                                 y: currentY
                             )
 
-                            // Calculate rotation
+                            // Rotation
 
                             let calculatedRotation =
                                 timeSeconds *
@@ -480,7 +821,7 @@ struct SnowCanvasView: View {
                                 by: Angle(degrees: calculatedRotation)
                             )
 
-                            // Calculate flake size
+                            // Size
 
                             let dynamicSize =
                                 flake.size * currentGlobalSize
@@ -517,7 +858,7 @@ struct SnowCanvasView: View {
     }
 }
 
-// --- 7. SNOWFLAKE GEOMETRIES ---
+// --- 8. SNOWFLAKE GEOMETRIES ---
 
 struct CrystalTemplateView: View {
 
